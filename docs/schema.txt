@@ -1,0 +1,107 @@
+DATABASE SCHEMA (text diagram)
+
+accounts_user
+- id (uuid, pk)
+- email (unique, indexed)
+- first_name
+- last_name
+- avatar
+- is_active
+- is_staff
+- date_joined
+- updated_at
+
+organizations_organization
+- id (uuid, pk)
+- name
+- slug (unique, indexed)
+- description
+- logo
+- owner_id -> accounts_user.id
+- created_at
+- updated_at
+
+organizations_membership
+- id (uuid, pk)
+- user_id -> accounts_user.id
+- organization_id -> organizations_organization.id
+- role (owner/admin/manager/member) (indexed)
+- is_active
+- joined_at
+
+organizations_invitation
+- id (uuid, pk)
+- organization_id -> organizations_organization.id
+- invited_by_id -> accounts_user.id (nullable)
+- email (indexed)
+- role
+- token (uuid, unique, indexed)
+- status (pending/accepted/declined/expired)
+- expires_at
+- created_at
+
+projects_project
+- id (uuid, pk)
+- organization_id -> organizations_organization.id (indexed)
+- name
+- description
+- status (indexed)
+- created_by_id -> accounts_user.id (nullable)
+- start_date
+- end_date
+- created_at
+- updated_at
+
+projects_projectmember
+- id (uuid, pk)
+- project_id -> projects_project.id
+- user_id -> accounts_user.id
+- role (lead/member/viewer)
+- added_at
+
+tasks_task
+- id (uuid, pk)
+- project_id -> projects_project.id (indexed)
+- title
+- description
+- status (indexed)
+- priority (indexed)
+- assignee_id -> accounts_user.id (nullable, indexed)
+- created_by_id -> accounts_user.id (nullable)
+- due_date (indexed)
+- position (indexed)
+- created_at
+- updated_at
+
+tasks_subtask
+- id (uuid, pk)
+- task_id -> tasks_task.id
+- title
+- is_completed
+- created_at
+
+tasks_comment
+- id (uuid, pk)
+- task_id -> tasks_task.id (indexed)
+- author_id -> accounts_user.id (nullable)
+- body
+- is_edited
+- created_at
+- updated_at
+
+tasks_activitylog
+- id (uuid, pk)
+- organization_id -> organizations_organization.id (indexed)
+- user_id -> accounts_user.id (nullable)
+- action (indexed)
+- entity_type (indexed)
+- entity_id
+- entity_name
+- metadata (json)
+- created_at (indexed)
+
+RELATIONSHIPS / TENANT BOUNDARY
+- Organization is the tenant boundary.
+- Project belongs to Organization.
+- Task belongs to Project (and thus Organization).
+- ActivityLog belongs directly to Organization.
