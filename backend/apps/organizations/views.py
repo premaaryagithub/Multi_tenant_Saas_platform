@@ -8,6 +8,7 @@ from rest_framework.response import Response
 from rest_framework.viewsets import ModelViewSet, ViewSet
 from django.contrib.auth import get_user_model
 from django.shortcuts import get_object_or_404
+from django.db import transaction
 from django.utils import timezone
 
 from .models import Organization, Membership, Invitation
@@ -16,9 +17,24 @@ from .serializers import (
     SendInvitationSerializer, InvitationSerializer, UpdateRoleSerializer
 )
 from .tasks import send_invitation_email
-from core.permissions import IsOrgAdmin, IsOrgOwner, IsOrgMember, get_user_membership
+from core.middleware import parse_uuid
+from core.permissions import IsOrgAdmin, IsOrgOwner, IsOrgMember, RoleChoices, get_user_membership
 
 User = get_user_model()
+
+
+def _role_grant_error(actor, new_role, target=None):
+    """
+    Return (message, status) if `actor` may not give `new_role`
+    (to `target`, if given), else None.
+    """
+    if new_role == RoleChoices.OWNER:
+        return 'The owner role cannot be granted.', status.HTTP_400_BAD_REQUEST
+    if not RoleChoices.gte(actor.role, new_role):
+        return 'You cannot grant a role higher than your own.', status.HTTP_403_FORBIDDEN
+    if target is not None and not RoleChoices.gte(actor.role, target.role):
+        return 'You cannot manage a member whose role is higher than yours.', status.HTTP_403_FORBIDDEN
+    return None
 
 
 class OrganizationViewSet(ModelViewSet):
@@ -41,6 +57,21 @@ class OrganizationViewSet(ModelViewSet):
         # Auto-create Owner membership for creator
         Membership.objects.create(user=self.request.user, organization=org, role='owner')
 
+    def check_permissions(self, request):
+        # Role checks on /organizations/{id}/... must use the organization in
+        # the URL. Without this they used the X-Org-Id header (or the user's
+        # latest membership), so an owner of one organization passed admin and
+        # owner checks on any other organization they were merely a member of.
+        pk = self.kwargs.get('pk')
+        if pk is not None:
+            org_id = parse_uuid(pk)
+            request._request.org = (
+                Organization.objects.filter(id=org_id).first() if org_id else None
+            )
+            request.__dict__.pop('_cached_membership', None)
+            request._request.__dict__.pop('_cached_membership', None)
+        super().check_permissions(request)
+
     def get_permissions(self):
         if self.action in ('update', 'partial_update', 'destroy'):
             return [permissions.IsAuthenticated(), IsOrgOwner()]
@@ -61,10 +92,15 @@ class OrganizationViewSet(ModelViewSet):
         org = self.get_object()
         serializer = UpdateRoleSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        membership = get_object_or_404(Membership, organization=org, user_id=user_id, is_active=True)
+        membership = get_object_or_404(
+            Membership, organization=org, user_id=parse_uuid(user_id), is_active=True)
         # Protect against demoting the owner
         if membership.role == 'owner' and serializer.validated_data['role'] != 'owner':
             return Response({'detail': 'Cannot change the owner role.'}, status=status.HTTP_400_BAD_REQUEST)
+        error = _role_grant_error(
+            get_user_membership(request), serializer.validated_data['role'], target=membership)
+        if error:
+            return Response({'detail': error[0]}, status=error[1])
         membership.role = serializer.validated_data['role']
         membership.save()
         return Response(MembershipSerializer(membership).data)
@@ -74,9 +110,16 @@ class OrganizationViewSet(ModelViewSet):
     def remove_member(self, request, pk=None, user_id=None):
         """DELETE /organizations/{id}/members/{user_id}/"""
         org = self.get_object()
-        membership = get_object_or_404(Membership, organization=org, user_id=user_id, is_active=True)
+        membership = get_object_or_404(
+            Membership, organization=org, user_id=parse_uuid(user_id), is_active=True)
         if membership.role == 'owner':
             return Response({'detail': 'Cannot remove the organization owner.'}, status=status.HTTP_400_BAD_REQUEST)
+        actor = get_user_membership(request)
+        if not RoleChoices.gte(actor.role, membership.role):
+            return Response(
+                {'detail': 'You cannot remove a member whose role is higher than yours.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
         membership.is_active = False
         membership.save()
         return Response(status=status.HTTP_204_NO_CONTENT)
@@ -90,14 +133,17 @@ class OrganizationViewSet(ModelViewSet):
             data=request.data, context={'organization': org, 'request': request}
         )
         serializer.is_valid(raise_exception=True)
+        error = _role_grant_error(get_user_membership(request), serializer.validated_data['role'])
+        if error:
+            return Response({'detail': error[0]}, status=error[1])
         invite = Invitation.objects.create(
             organization=org,
             invited_by=request.user,
             email=serializer.validated_data['email'],
             role=serializer.validated_data['role'],
         )
-        # Dispatch email asynchronously
-        send_invitation_email.delay(str(invite.id))
+        # Dispatch email asynchronously, only once the invitation is saved
+        transaction.on_commit(lambda: send_invitation_email.delay(str(invite.id)))
         return Response(InvitationSerializer(invite).data, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=['get'],
@@ -124,22 +170,26 @@ class AcceptInvitationView(generics.GenericAPIView):
                 {'detail': 'Invitation is expired or already used.'},
                 status=status.HTTP_400_BAD_REQUEST
             )
-        if invite.email != request.user.email:
+        if invite.email.lower() != request.user.email.lower():
             return Response(
                 {'detail': 'This invitation is not for your email address.'},
                 status=status.HTTP_403_FORBIDDEN
             )
-        membership, created = Membership.objects.get_or_create(
-            user=request.user,
-            organization=invite.organization,
-            defaults={'role': invite.role}
-        )
-        if not created:
-            membership.is_active = True
-            membership.save()
+        with transaction.atomic():
+            membership, created = Membership.objects.get_or_create(
+                user=request.user,
+                organization=invite.organization,
+                defaults={'role': invite.role}
+            )
+            if not created and not membership.is_active:
+                # A removed member who is re-invited gets the invited role,
+                # not the role they had before they were removed.
+                membership.is_active = True
+                membership.role = invite.role
+                membership.save(update_fields=['is_active', 'role'])
 
-        invite.status = 'accepted'
-        invite.save()
+            invite.status = 'accepted'
+            invite.save(update_fields=['status'])
         return Response(MembershipSerializer(membership).data, status=status.HTTP_200_OK)
 
 

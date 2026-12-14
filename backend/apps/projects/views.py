@@ -6,6 +6,10 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from django.shortcuts import get_object_or_404
 from django.contrib.auth import get_user_model
+from django.db.models import Count, Q
+
+from apps.organizations.models import Membership
+from core.middleware import parse_uuid
 
 from .models import Project, ProjectMember
 from .serializers import ProjectSerializer, ProjectListSerializer, ProjectMemberSerializer
@@ -23,6 +27,12 @@ class ProjectViewSet(viewsets.ModelViewSet):
     """
     permission_classes = [permissions.IsAuthenticated, IsOrgMember]
 
+    def get_permissions(self):
+        # Editing or deleting a project needs Manager+, as documented above.
+        if self.action in ('update', 'partial_update', 'destroy'):
+            return [permissions.IsAuthenticated(), IsOrgManager()]
+        return super().get_permissions()
+
     def get_serializer_class(self):
         if self.action == 'list':
             return ProjectListSerializer
@@ -36,6 +46,11 @@ class ProjectViewSet(viewsets.ModelViewSet):
             Project.objects.filter(organization=org)
             .select_related('created_by', 'organization')
             .prefetch_related('project_members__user')
+            # Task counts in the same query, instead of 1-2 extra queries per project
+            .annotate(
+                task_total=Count('tasks', distinct=True),
+                task_done=Count('tasks', filter=Q(tasks__status='done'), distinct=True),
+            )
         )
 
     def perform_create(self, serializer):
@@ -55,9 +70,21 @@ class ProjectViewSet(viewsets.ModelViewSet):
     def add_member(self, request, pk=None):
         """POST /projects/{id}/add_member/ — add a user to the project."""
         project = self.get_object()
-        user_id = request.data.get('user_id')
+        user_id = parse_uuid(request.data.get('user_id'))
         role = request.data.get('role', 'member')
-        user = get_object_or_404(User, id=user_id)
+        if role not in dict(ProjectMember.ROLE_CHOICES):
+            return Response({'role': f'Must be one of: {", ".join(dict(ProjectMember.ROLE_CHOICES))}.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        # Only active members of this organization can be added (tenant isolation).
+        membership = (
+            Membership.objects.select_related('user')
+            .filter(organization=project.organization, user_id=user_id, is_active=True)
+            .first()
+        ) if user_id else None
+        if membership is None:
+            return Response({'user_id': 'User must be an active member of this organization.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        user = membership.user
         pm, created = ProjectMember.objects.get_or_create(
             project=project, user=user, defaults={'role': role}
         )
@@ -70,6 +97,6 @@ class ProjectViewSet(viewsets.ModelViewSet):
     def remove_member(self, request, pk=None, user_id=None):
         """DELETE /projects/{id}/members/{user_id}/"""
         project = self.get_object()
-        pm = get_object_or_404(ProjectMember, project=project, user_id=user_id)
+        pm = get_object_or_404(ProjectMember, project=project, user_id=parse_uuid(user_id))
         pm.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)

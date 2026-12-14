@@ -95,7 +95,9 @@ CACHES = {
     }
 }
 
-if 'test' in sys.argv or config('USE_LOCAL_CACHE', default=False, cast=bool):
+RUNNING_TESTS = 'test' in sys.argv
+
+if RUNNING_TESTS or config('USE_LOCAL_CACHE', default=False, cast=bool):
     CACHES = {
         'default': {
             'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
@@ -112,6 +114,8 @@ CELERY_ACCEPT_CONTENT = ['json']
 CELERY_TASK_SERIALIZER = 'json'
 CELERY_RESULT_SERIALIZER = 'json'
 CELERY_TIMEZONE = 'UTC'
+# Tests run Celery tasks in-process, so they need no Redis broker.
+CELERY_TASK_ALWAYS_EAGER = RUNNING_TESTS
 CELERY_BEAT_SCHEDULER = 'django_celery_beat.schedulers:DatabaseScheduler'
 
 # ------------------------------------------------------------------

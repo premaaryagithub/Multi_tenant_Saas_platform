@@ -4,7 +4,17 @@ based on the authenticated user's membership.
 
 All downstream views can access request.org to scope queries.
 """
+import uuid
+
 from django.utils.functional import SimpleLazyObject
+
+
+def parse_uuid(value):
+    """Return value as a UUID, or None if it is not a valid UUID."""
+    try:
+        return uuid.UUID(str(value))
+    except (TypeError, ValueError, AttributeError):
+        return None
 
 
 def get_current_org(request):
@@ -16,11 +26,15 @@ def get_current_org(request):
         from apps.organizations.models import Membership
         user = request.user
         if user and user.is_authenticated:
-            org_id = (
+            requested = (
                 request.headers.get('X-Org-Id')
                 or getattr(request, '_org_id_override', None)
             )
-            if org_id:
+            org_id = parse_uuid(requested) if requested else None
+            if requested and org_id is None:
+                # Malformed org id: no tenant (403 downstream), not a server error.
+                request._cached_org = None
+            elif org_id:
                 membership = (
                     Membership.objects
                     .select_related('organization')

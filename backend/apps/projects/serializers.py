@@ -19,6 +19,15 @@ class ProjectMemberSerializer(serializers.ModelSerializer):
         read_only_fields = ('id', 'added_at')
 
 
+def _task_counts(project):
+    """(total, done) from the queryset annotations, or from the database if absent."""
+    if hasattr(project, 'task_total'):
+        return project.task_total, project.task_done
+    total = project.tasks.count()
+    done = project.tasks.filter(status='done').count() if total else 0
+    return total, done
+
+
 class ProjectSerializer(serializers.ModelSerializer):
     created_by = UserSerializer(read_only=True)
     members = ProjectMemberSerializer(source='project_members', many=True, read_only=True)
@@ -35,16 +44,12 @@ class ProjectSerializer(serializers.ModelSerializer):
         read_only_fields = ('id', 'created_by', 'created_at', 'updated_at')
 
     def get_task_count(self, obj):
-        if hasattr(obj, 'task_count_prefetch'):
-            return obj.task_count_prefetch
-        return obj.tasks.count()
+        return _task_counts(obj)[0]
 
     def get_completion_rate(self, obj):
-        tasks = obj.tasks.all()
-        total = tasks.count()
+        total, done = _task_counts(obj)
         if total == 0:
             return 0
-        done = tasks.filter(status='done').count()
         return round((done / total) * 100, 1)
 
 
@@ -57,4 +62,4 @@ class ProjectListSerializer(serializers.ModelSerializer):
         fields = ('id', 'name', 'status', 'start_date', 'end_date', 'task_count', 'created_at')
 
     def get_task_count(self, obj):
-        return obj.tasks.count()
+        return _task_counts(obj)[0]

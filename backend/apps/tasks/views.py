@@ -17,6 +17,7 @@ from core.permissions import (
     get_user_membership,
 )
 
+from .cache import analytics_cache_key
 from .models import ActivityLog, Comment, SubTask, Task
 from .serializers import (
     ActivityLogSerializer,
@@ -249,7 +250,7 @@ class TaskViewSet(viewsets.ModelViewSet):
         if org is None:
             return Response({}, status=status.HTTP_400_BAD_REQUEST)
 
-        cache_key = f'org:{org.id}:task_analytics'
+        cache_key = analytics_cache_key(org.id)
         cached = cache.get(cache_key)
         if cached is not None:
             return Response(cached)
